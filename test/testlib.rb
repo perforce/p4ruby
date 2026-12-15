@@ -68,6 +68,7 @@ module P4RubyTest
     ENV.delete('P4CONFIG')
     ENV.delete('P4ENVIRO')
     ENV['P4ENVIRO'] = enviro_file
+    ENV['P4TICKETS'] = tickets_file
     create_workspace_tree
     Dir.chdir(client_root)
     ENV.delete('PWD')
@@ -136,6 +137,7 @@ module P4RubyTest
       retry_rm_rf(server_root)
       retry_rm_rf(client_root)
       File.unlink(enviro_file) if File.exist?(enviro_file)
+      File.unlink(tickets_file) if File.exist?(tickets_file)
       begin
         Dir.rmdir(test_root) if File.directory?(test_root)
         Dir.rmdir(@@ROOTDIR) if File.directory?(@@ROOTDIR)
@@ -195,6 +197,10 @@ module P4RubyTest
 
   def enviro_file
     File.expand_path(File.join(test_root, 'p4enviro'))
+  end
+
+  def tickets_file
+    File.expand_path(File.join(test_root, 'p4tickets'))
   end
 
   #

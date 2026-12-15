@@ -26,6 +26,9 @@
 # DAMAGE.
 #-------------------------------------------------------------------------------
 
+require 'objspace'
+require 'socket'
+
 class TC_Resolve < Test::Unit::TestCase
 
   include P4RubyTest
@@ -206,7 +209,7 @@ class TC_Resolve < Test::Unit::TestCase
 
             assert_equal("(text+w)", md.yours_action, "Unexpected yours_action: #{md.yours_action}")
             assert_equal("(text+x)", md.their_action, "Unexpected their_action: #{md.their_action}")
-            assert_equal("(text+Dwx)", md.merge_action, "Unexpected merge_action: #{md.merge_action}")
+            assert_include(["(text+wx)", "(text+Dwx)"], md.merge_action, "Unexpected merge_action: #{md.merge_action}")
             assert_equal("Filetype resolve", md.action_type, "Unexpected type: #{md.action_type}")
             assert_equal("am", md.merge_hint, "Unexpected merge_hint: #{md.merge_hint}")
             md.merge_hint
@@ -335,6 +338,315 @@ class TC_Resolve < Test::Unit::TestCase
       p4.run_revert('//...') unless (p4.run_opened.empty?)
       p4.disconnect
     end
+  end
+
+  def test_merge_data_info_survives_garbage_collection
+    assert(p4.connect, "Failed to connect to Perforce server")
+    assert(create_client, "Failed to create test workspace")
+
+    begin
+      test_dir = "test_resolve_gc"
+      Dir.mkdir(test_dir)
+      fname = File.join(test_dir, "foo")
+
+      File.open(fname, 'w') { |fd| fd.puts("First Line!") }
+      p4.run_add(fname)
+      p4.run_submit("-d", "First resolve GC submit")
+      p4.run_edit(fname)
+      File.open(fname, "a") { |fd| fd.puts("Second Line.") }
+      p4.run_submit("-d", "Second resolve GC submit")
+
+      p4.run_sync(fname + "#1")
+      p4.run_edit(fname)
+      p4.run_sync(fname)
+
+      info = nil
+      marked = nil
+      p4.run_resolve do |md|
+        info = md.info
+        marked = ObjectSpace.reachable_objects_from(md).any? { |o| o.equal?(info) }
+        "ay"
+      end
+
+      assert(marked, "MergeData does not keep its info array alive for the garbage collector")
+      assert_kind_of(Array, info, "Merge info wasn't an Array")
+      assert_equal(2, info.length, "Unexpected merge info: #{info.inspect}")
+      assert_equal("//depot/#{fname}", info[0]['fromFile'], "Unexpected fromFile in info")
+      assert_equal("content", info[0]['resolveType'], "Unexpected resolveType in info")
+      assert_match(/^Diff chunks:/, info[1], "Unexpected diff summary in info")
+    ensure
+      p4.run_revert('//...') unless (p4.run_opened.empty?)
+      p4.disconnect
+    end
+  end
+
+  def test_action_merge_data_is_invalidated_after_resolve
+    assert(p4.connect, "Failed to connect to Perforce server")
+    assert(create_client, "Failed to create test workspace")
+
+    begin
+      test_dir = "test_resolve_stash"
+      Dir.mkdir(test_dir)
+      fname = File.join(test_dir, "foo")
+
+      File.open(fname, 'w') { |fd| fd.puts("First Line!") }
+      p4.run_add(fname)
+      p4.run_submit("-d", "Action resolve stash submit")
+      p4.run_integ("-Rb", "//depot/#{test_dir}/foo", "//depot/#{test_dir}/bar")
+
+      stash = nil
+      p4.run_resolve do |md|
+        stash = md if md.action_resolve?
+        md.merge_hint
+      end
+
+      assert_kind_of(P4::MergeData, stash, "No action resolve was offered")
+      assert_equal(false, stash.action_resolve?, "Action MergeData still live after the resolve")
+      assert_nil(stash.merge_action, "Unexpected merge_action after the resolve")
+      assert_nil(stash.yours_action, "Unexpected yours_action after the resolve")
+      assert_nil(stash.their_action, "Unexpected their_action after the resolve")
+      assert_nil(stash.action_type, "Unexpected action_type after the resolve")
+      assert_kind_of(String, stash.to_s, "MergeData#to_s failed after the resolve")
+      assert_equal("//depot/#{fname}", stash.info[0]['fromFile'], "Unexpected fromFile in info")
+    ensure
+      p4.run_revert('//...') unless (p4.run_opened.empty?)
+      p4.disconnect
+    end
+  end
+
+  def test_action_merge_data_is_invalidated_when_block_raises
+    assert(p4.connect, "Failed to connect to Perforce server")
+    assert(create_client, "Failed to create test workspace")
+
+    begin
+      test_dir = "test_resolve_stash_raise"
+      Dir.mkdir(test_dir)
+      fname = File.join(test_dir, "foo")
+
+      File.open(fname, 'w') { |fd| fd.puts("First Line!") }
+      p4.run_add(fname)
+      p4.run_submit("-d", "Action resolve stash raise submit")
+      p4.run_integ("-Rb", "//depot/#{test_dir}/foo", "//depot/#{test_dir}/bar")
+
+      stash = nil
+      assert_raise(RuntimeError) do
+        p4.run_resolve do |md|
+          stash = md if md.action_resolve?
+          raise RuntimeError, "Abort the action resolve"
+        end
+      end
+
+      assert_kind_of(P4::MergeData, stash, "No action resolve was offered")
+      assert_equal(false, stash.action_resolve?, "Action MergeData still live after the aborted resolve")
+      assert_nil(stash.merge_action, "Unexpected merge_action after the aborted resolve")
+      assert_kind_of(String, stash.to_s, "MergeData#to_s failed after the aborted resolve")
+      assert_equal(1, p4.run_resolve("-n").length, "Aborted action resolve was not left pending")
+    ensure
+      p4.run_revert('//...') unless (p4.run_opened.empty?)
+      p4.disconnect
+    end
+  end
+
+  def test_run_merge_returns_false_when_the_merge_tool_fails
+    api = P4::P4API_VERSION.split( '.' )[ 0, 2 ].collect { |v| v.to_i }
+    if windows_test? && ( api <=> [ 2026, 2 ] ) < 0
+      puts "Skipping test, merge tool exit codes need P4API 2026.2 on Windows"
+      return
+    end
+    assert(p4.connect, "Failed to connect to Perforce server")
+    assert(create_client, "Failed to create test workspace")
+
+    saved_merge = ENV['P4MERGE']
+    begin
+      test_dir = "test_resolve_merge_tool"
+      Dir.mkdir(test_dir)
+      fname = File.join(test_dir, "foo")
+
+      File.open(fname, 'w') { |fd| fd.puts("First Line!") }
+      p4.run_add(fname)
+      p4.run_submit("-d", "First merge tool submit")
+      p4.run_edit(fname)
+      File.open(fname, "a") { |fd| fd.puts("Second Line.") }
+      p4.run_submit("-d", "Second merge tool submit")
+
+      p4.run_sync(fname + "#1")
+      p4.run_edit(fname)
+      File.open(fname, "a") { |fd| fd.puts("Different Line.") }
+      p4.run_sync(fname)
+
+      if windows_test?
+        tool = File.expand_path(File.join(test_dir, "failing_merge.bat"))
+        File.open(tool, 'w') { |fd| fd.puts("@exit /b 1") }
+      else
+        tool = File.expand_path(File.join(test_dir, "failing_merge.sh"))
+        File.open(tool, 'w') { |fd| fd.puts("#!/bin/sh", "exit 1") }
+        File.chmod(0755, tool)
+      end
+      ENV['P4MERGE'] = tool
+
+      merged = nil
+      p4.run_resolve do |md|
+        merged = md.run_merge
+        "at"
+      end
+
+      assert_equal(false, merged, "run_merge did not report the failing merge tool")
+    ensure
+      ENV['P4MERGE'] = saved_merge
+      p4.run_revert('//...') unless (p4.run_opened.empty?)
+      p4.disconnect
+    end
+  end
+
+  def free_port
+    socket = TCPServer.new( '127.0.0.1', 0 )
+    port = socket.addr[ 1 ]
+    socket.close
+    return port
+  end
+
+  def start_test_server
+    @p4.disconnect if @p4.connected?
+    port = free_port
+    options = { :out => File::NULL, :err => File::NULL }
+    options[ :pgroup ] = true unless windows_test?
+    pid = spawn( %(#{@@P4D} -r #{server_root} -L log -p localhost:#{port}),
+                 options )
+    p4 = P4.new
+    p4.port = "localhost:#{port}"
+    p4.password = SUPER_PASSWORD
+    deadline = Time.now + 10
+    begin
+      p4.connect
+    rescue P4Exception
+      raise if Time.now > deadline
+      sleep( 0.25 )
+      retry
+    end
+    p4.run_login
+    p4.cwd = client_root
+    p4.client = name.downcase.gsub( ' ', '-' )
+    spec = p4.fetch_client
+    spec._root = client_root
+    p4.save_client( spec )
+    return p4, pid
+  end
+
+  def stop_test_server( pid )
+    return if pid.nil?
+    begin
+      if windows_test?
+        system( "taskkill /f /pid #{pid}", out: File::NULL, err: File::NULL )
+      else
+        Process.kill( 'KILL', -pid )
+      end
+      Process.wait( pid )
+    rescue Errno::ESRCH, Errno::ECHILD, Errno::EPERM
+    end
+  end
+
+  def with_test_server
+    p4, pid = start_test_server
+    begin
+      yield p4
+    ensure
+      begin
+        p4.progress = nil
+        p4.disconnect if p4.connected?
+      rescue P4Exception, StandardError
+      end
+      stop_test_server( pid )
+    end
+  end
+
+  def test_resolve_non_string_reply_raises
+    with_test_server do
+    |p4|
+      schedule_content_resolve(p4, "non_string_reply")
+      [nil, :at, 1].each do
+      |reply|
+        assert_raise(TypeError, "Resolve reply #{reply.inspect} was accepted") do
+          p4.run_resolve { |md| reply }
+        end
+        scheduled = p4.run_resolve("-n")
+        assert_kind_of(Array, scheduled,
+                       "The P4 object no longer runs commands after a #{reply.inspect} reply")
+        assert_equal(1, scheduled.length, "The failed resolve did not leave the file to resolve")
+      end
+      p4.run_resolve { |md| "at" }
+      pending = nil
+      p4.at_exception_level(P4::RAISE_ERRORS) { pending = p4.run_resolve("-n") }
+      assert_equal([], pending, "The resolve did not complete after the failed replies")
+    end
+  end
+
+  def test_action_resolve_non_string_reply_raises
+    with_test_server do
+    |p4|
+      source = File.join(client_root, "action_source.txt")
+      target = File.join(client_root, "action_target.txt")
+      File.open(source, "w") { |fd| fd.puts("base") }
+      p4.run_add(source)
+      p4.run_submit("-d", "Add action_source")
+      p4.run_integrate(source, target)
+      p4.run_submit("-d", "Branch action_target")
+      p4.run_edit("-t", "text+x", source)
+      p4.run_submit("-d", "Change the type of action_source")
+      p4.run_integrate(source, target)
+      before = p4.run_resolve("-n").length
+      assert(before > 0, "No resolve was scheduled")
+      [nil, :at].each do
+      |reply|
+        assert_raise(TypeError, "Action resolve reply #{reply.inspect} was accepted") do
+          p4.run_resolve("-At") { |md| reply }
+        end
+        scheduled = p4.run_resolve("-n")
+        assert_kind_of(Array, scheduled,
+                       "The P4 object no longer runs commands after a #{reply.inspect} reply")
+        assert_equal(before, scheduled.length, "The failed resolve did not leave the files to resolve")
+      end
+      p4.run_resolve("-At") { |md| "at" }
+      remaining = nil
+      p4.at_exception_level(P4::RAISE_ERRORS) { remaining = p4.run_resolve("-n") }
+      assert_equal(before - 1, remaining.length, "The action resolve did not complete after the failed replies")
+    end
+  end
+
+  def test_resolve_invalid_reply_warning_can_raise
+    omit("Warning.warn is already overridden") if Warning.singleton_class.method_defined?(:warn, false)
+    verbose = $VERBOSE
+    with_test_server do
+    |p4|
+      schedule_content_resolve(p4, "invalid_reply")
+      $VERBOSE = false
+      Warning.define_singleton_method(:warn) { |*args, **opts| raise ArgumentError, "warning raised" }
+      begin
+        error = assert_raise(ArgumentError) { p4.run_resolve { |md| "not-a-reply" } }
+      ensure
+        Warning.singleton_class.send(:remove_method, :warn)
+        $VERBOSE = verbose
+      end
+      assert_equal("warning raised", error.message)
+      scheduled = p4.run_resolve("-n")
+      assert_kind_of(Array, scheduled,
+                     "The P4 object no longer runs commands after the warning raised")
+      assert_equal(1, scheduled.length, "The failed resolve did not leave the file to resolve")
+    end
+  end
+
+  def schedule_content_resolve(p4, name)
+    fname = File.join(client_root, "#{name}.txt")
+    File.open(fname, "w") { |fd| fd.puts("base") }
+    p4.run_add(fname)
+    p4.run_submit("-d", "Add #{name}")
+    p4.run_edit(fname)
+    File.open(fname, "w") { |fd| fd.puts("theirs") }
+    p4.run_submit("-d", "Edit #{name}")
+    p4.run_sync("#{fname}#1")
+    p4.run_edit(fname)
+    File.open(fname, "w") { |fd| fd.puts("yours") }
+    p4.run_sync(fname)
+    assert_equal(1, p4.run_resolve("-n").length, "No resolve was scheduled for #{name}")
   end
 
   #

@@ -177,6 +177,9 @@ def set_platform_cxxflags
   if (p4osname == 'LINUX') && (gcc == 'yes')
     $CXXFLAGS += " -std=c++11 "
   end
+  if (p4osname == 'MINGW' || p4osname == 'MINGW32') && $CXXFLAGS !~ /(^|\s)-O\d/
+    $CXXFLAGS += " -O2 "
+  end
 end
 
 
@@ -357,6 +360,9 @@ def create_p4rubyconf_header(p4api_version, libs)
   |ch|
     ch.puts(macro_def("P4APIVER_STRING", p4api_version.to_s))
     ch.puts(macro_def("P4APIVER_ID", p4api_version.to_i, false))
+    if p4api_version.to_i >= (2026 << 8 | 2)
+      ch.puts("#define HAVE_P4API_2026_2\t1")
+    end
     ch.puts(macro_def("P4API_PATCHLEVEL", p4api_version.patchlevel, false))
     ch.puts(macro_def("P4API_PATCHLEVEL_STRING", p4api_version.patchlevel.to_s))
     ch.puts(macro_def("P4RUBY_VERSION", P4::VERSION))
@@ -506,7 +512,7 @@ def filename
             when /1.0/
                 filename = 'p4api-glibc2.3-openssl1.0.2.tgz'
             when /3.*/
-                filename = 'p4api-glibc2.3-openssl3.tgz'
+                filename = 'p4api-glibc2.12-openssl3.tgz'
         end
     end
   end
@@ -525,6 +531,9 @@ def download_api_via_https
 
   Net::HTTP.start(uri.host, uri.port, :use_ssl =>true) do |http|
       resp = http.get("/" + dir + "/" + filename)
+      unless resp.is_a?(Net::HTTPSuccess)
+          raise "Unable to download https://#{uri.host}/#{dir}/#{filename}: HTTP #{resp.code} #{resp.message}"
+      end
       open(filename, "wb") do |file|
           file.write(resp.body)
       end

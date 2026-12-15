@@ -33,7 +33,6 @@
 #*******************************************************************************
 
 require 'P4/version'
-require 'fiddle'
 
 #
 # Ruby 3.4 introduced a change affecting DLL loading behavior, which impacts 
@@ -45,18 +44,25 @@ require 'fiddle'
 # before loading dependent libraries in windows. 
 #
 if Gem.win_platform?
-  dll_path = File.join(RbConfig::CONFIG['bindir'], 'ruby_builtin_dlls', 'libwinpthread-1.dll')
+  dll_dir = File.join(RbConfig::CONFIG['bindir'], 'ruby_builtin_dlls')
 
-  if File.exist?(dll_path)
-    begin
-      Fiddle.dlopen(dll_path)
-    rescue Fiddle::DLError => e
-      puts "Failed to load #{dll_path}: #{e.message}"
+  if defined?(RubyInstaller::Runtime)
+    RubyInstaller::Runtime.add_dll_directory(dll_dir)
+  else
+    require 'fiddle'
+    dll_path = File.join(dll_dir, 'libwinpthread-1.dll')
+
+    if File.exist?(dll_path)
+      begin
+        Fiddle.dlopen(dll_path)
+      rescue Fiddle::DLError => e
+        puts "Failed to load #{dll_path}: #{e.message}"
+        exit 1
+      end
+    else
+      puts "Error: DLL not found at #{dll_path}"
       exit 1
     end
-  else
-    puts "Error: DLL not found at #{dll_path}"
-    exit 1
   end
 end
 
@@ -198,14 +204,33 @@ class P4
       if ( a.length != 1 )
         raise( P4Exception, "Method P4##{m.to_s} requires an argument", caller)
       end
-      return self.parse_spec( $1, a.shift )
+      form = a.shift
+      spec = self.parse_spec( $1, form )
+      comment_lines = []
+      form.lines.each do |line|
+        break if line !~ /^#/ && line !~ /^\s*$/
+        comment_lines << line if line.start_with?('#')
+      end
+      spec.comment = comment_lines.join
+      return spec
 
       # Generic format_* methods
     elsif ( m.to_s =~ /^format_(.*)/ )
       if ( a.length != 1 )
         raise( P4Exception, "Method P4##{m.to_s} requires an argument", caller)
       end
-      return self.format_spec( $1, a.shift )
+      spec = a.shift
+      form = self.format_spec( $1, spec )
+      comment = spec.respond_to?(:comment) ? spec.comment : ''
+      if comment.empty?
+        return form
+      else
+        # Strip any leading comment block from format_spec output to avoid duplication
+        form_lines = form.lines
+        first_non_comment = form_lines.index { |l| l !~ /^#/ && l !~ /^\s*$/ } || 0
+        form_without_comments = form_lines[first_non_comment..-1].join
+        return comment.end_with?("\n") ? comment + form_without_comments : comment + "\n" + form_without_comments
+      end
 
       #
       # Generic each_* methods
@@ -300,7 +325,9 @@ class P4
   # Simple interface for using "p4 login"
   #
   def run_login( *args )
-    self.input = self.password
+    password = self.password
+    password2 = self._password2
+    self.input = ( password2.nil? || password2.empty? ) ? password : password2
     return self.run( "login", args )
   end
 
@@ -487,6 +514,17 @@ class P4
     #
     def permitted_fields
       @fields.values
+    end
+
+    #
+    # Accessor for comments in spec forms
+    #
+    def comment
+      @comment || ''
+    end
+
+    def comment=( val )
+      @comment = val
     end
 
     #

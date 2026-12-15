@@ -102,4 +102,31 @@ class TC_Output < Test::Unit::TestCase
       p4.disconnect
     end
   end
+
+  def test_run_keeps_converted_arguments
+    assert( p4.connect, "Failed to connect to Perforce server" )
+    assert( create_client, "Failed to create test workspace" )
+    begin
+      p4.exception_level = P4::RAISE_ERRORS
+      args = [ :arg01, :arg02, 1003, 1004, :arg05, 1006, :arg07, 1008 ]
+      auto_compact = GC.auto_compact
+      begin
+        GC.auto_compact = true
+      rescue NotImplementedError
+      end
+      GC.stress = true
+      begin
+        p4.run( "files", *args )
+      ensure
+        GC.stress = false
+        GC.auto_compact = auto_compact
+      end
+      names = p4.warnings.map { |w| w[ /\A\S+/ ] }
+      assert_equal( args.map( &:to_s ), names,
+                    "The server did not receive the arguments that were passed" )
+    ensure
+      GC.stress = false
+      p4.disconnect
+    end
+  end
 end

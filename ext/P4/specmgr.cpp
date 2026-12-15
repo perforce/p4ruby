@@ -132,6 +132,9 @@ struct defaultspec {
 	"MaxLockTime;code:407;type:word;len:12;;"
 	"MaxOpenFiles;code:413;type:word;len:12;;"
 	"MaxMemory;code:NNN;type:word;len:12;;"
+	"MaxCost;code:NNN;type:word;len:12;;"
+	"CostThreshold;code:NNN;type:word;len:12;;"
+	"MaxCommands;code:NNN;type:word;len:12;;"
 	"Timeout;code:406;type:word;len:12;;"
 	"IdleTimeout;code:NNN;type:word;len:12;;"
 	"PasswordTimeout;code:409;type:word;len:12;;"
@@ -327,7 +330,7 @@ struct defaultspec {
 	"JobView;code:656;type:line;len:64;;"
 	"Password;code:657;len:32;;"
 	"AuthMethod;code:662;fmt:L;len:10;val:"
-	"perforce/perforce+2fa/ldap/ldap+2fa;;"
+	"perforce/perforce+2fa/ldap/ldap+2fa/idp;;"
 	"Reviews;code:658;type:wlist;len:64;;"
     },
     { 0, 0}

@@ -1,7 +1,7 @@
                            Release Notes for
                         P4Ruby, P4 API for Ruby
 
-                            Version 2026.1
+                            Version 2026.2
 
 Introduction
 
@@ -28,13 +28,9 @@ Introduction
 
 Important End-of-Life Notice
 
-    This release of P4Ruby is the last to support the mingw64x86 platform
-    and test against Ruby 3.2, which is in EOL status. This is part of our
+    This release of P4Ruby is the last to support and test against Ruby 3.3,
+    which reaches end of life on March 31, 2027. This is part of our
     commitment to focus on supported technology platforms.
-
-    This release of P4Ruby is the last to support and test against Windows 10,
-    which is in EOL status. This is part of our commitment to focus on
-    supported technology platforms.
 
 --------------------------------------------------------------------------
 
@@ -87,26 +83,26 @@ Compatibility Statements
 
     Server Compatibility
 
-      This release of P4Ruby supports the 2026.1 P4 Server.
+      This release of P4Ruby supports the 2026.2 P4 Server.
       Older releases might work but are not supported.
 
     API Compatibility
 
-      This release of P4Ruby supports the 2026.1 P4 C/C++ API
-      (2026.1/2951233). Older releases might work but are not supported.
+      This release of P4Ruby supports the 2026.2 P4 C/C++ API
+      (2026.2/3151160). Older releases might work but are not supported.
 
     Ruby Compatibility
 
-      This release of P4Ruby is supported on Ruby versions 3.2, 3.3 
-      and 3.4
+      This release of P4Ruby is supported on Ruby versions 3.3, 3.4
+      and 4.0
 
       For detailed compatibility, please check the following table:
 
         Ruby Release | P4Ruby Release
         ===================================             
-             3.2     | 2023.1 or later
              3.3     | 2024.2 or later
              3.4     | 2024.2.1 or later
+             4.0     | 2026.2 or later
 
     OpenSSL Compatibility
 
@@ -116,7 +112,7 @@ Compatibility Statements
       Beginning with the 2017.1 release of the P4 C/C++ API, the dependency
       on OpenSSL is now enforced and the SSL stub library has been removed.
       Executables linked against the P4 C/C++ API libraries must also be linked against
-      real OpenSSL libraries. The 2026.1 server requires OpenSSL 3.x.x.
+      real OpenSSL libraries. The 2026.2 server requires OpenSSL 3.5.x.
       It is recommended to use the latest available patch version.
 
     Platform Compatibility
@@ -126,12 +122,12 @@ Compatibility Statements
 
         Windows for Intel(x64)
             Server 2016, 2019, 2022, 2025
-            Windows 10, 11
+            Windows 11
         Linux kernel 2.6+ for Intel(x86_64)
-            Ubuntu 22.04, 24.04
+            Ubuntu 22.04, 24.04, 26.04
             Rocky Linux 9, 10
         Linux kernel 2.6+ for ARM(aarch64)
-            Ubuntu 22.04, 24.04
+            Ubuntu 22.04, 24.04, 26.04
             Rocky Linux 9, 10
 
     Compiler Compatibility
@@ -160,6 +156,59 @@ Key to symbols used in change notes below.
       * -- requires new P4Ruby
      ** -- requires P4Ruby built with new P4 C/C++ API
     *** -- requires new p4d server program
+
+--------------------------------------------------------------------------
+
+New functionalities in 2026.2 (2026.2/3175574) (2026/12/10)
+
+    #3151768 (Job #142124) * ** ***
+        This release of P4Ruby supports the 2026.2 P4 C/C++ API.
+        Updated the stored spec templates to match the 2026.2 P4 Server
+        specs: the group spec adds the MaxCost, CostThreshold and
+        MaxCommands fields, and the user spec AuthMethod field accepts idp.
+
+    #3152289 (Job #140342) *
+        Added P4#set_break to cancel a running command. The connection is
+        re-established automatically after a cancel.
+
+    #3152315 (Job #142119) * ** ***
+        Added P4#rpc_retries to retry commands refused by the server's rate
+        limits, and P4#access_token= to log in with an access token.
+
+    #3153306 (Job #140611) *
+        Added support for Ruby 4.0
+
+    #3153322 (Job #135066)
+        Added support for Ubuntu 26.04
+
+    #3156373 (Job #143418) *
+        The Windows gems for P4Ruby are now shipped with OpenSSL 3.5
+        (3.5.9), as OpenSSL 3.0 has reached end of life.
+
+Bugs fixed in 2026.2 (2026.2/3175574) (2026/12/10)
+
+    #3151696 (Job #143066) *
+        P4#run_login now answers the login prompt with the password set in
+        P4#password or P4PASSWD, not a ticket, so logging in again works.
+
+    #3152255 (Job #139676) *
+        P4::Map can now be made case-sensitive or case-insensitive with
+        P4::Map#set_case_sensitivity; reversed and joined maps keep it.
+        Fixed crashes when a P4::MergeData was used during or after
+        a resolve.
+
+    #3152484 (Job #143064) *
+        An exception raised in a P4::OutputHandler method is now raised to
+        the caller. Previously it was ignored and partial output returned.
+
+    #3152491 (Job #143063) *
+        An exception raised while converting P4#input to a string is now
+        raised to the caller instead of leaving the P4 object unusable.
+
+    #3153500 (Job #143342) *
+        A non-String resolve reply or a P4::Progress exception no longer
+        leaves the P4 object unusable. Fixed a crash in P4::Map.join and
+        corrupted non-String P4#run arguments.
 
 --------------------------------------------------------------------------
 

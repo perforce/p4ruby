@@ -32,6 +32,36 @@ class TC_Password < Test::Unit::TestCase
     "Test 'p4 password' and 'p4 login'"
   end
 
+  def test_run_login_twice
+    assert(p4.connect, 'Failed to connect to Perforce server')
+    begin
+      p4.password = SUPER_PASSWORD
+      assert(p4.run_login, 'First login failed')
+      result = p4.run_login
+      assert(result, 'Second login failed')
+      assert_equal(p4.user, result[0]['User'],
+                   'Second run_login did not authenticate as the same user')
+    ensure
+      p4.disconnect if p4.connected?
+    end
+  end
+
+  def test_password_is_the_ticket_after_login
+    assert(p4.connect, 'Failed to connect to Perforce server')
+    begin
+      p4.password = SUPER_PASSWORD
+      assert(p4.run_login, 'Login failed')
+      ticket = p4.password
+      assert_not_empty(ticket, 'P4#password is empty after login')
+      assert_not_equal(SUPER_PASSWORD, ticket,
+                       'P4#password returned the password after login, not the ticket')
+      assert(File.read(p4.ticket_file).include?(':' + ticket),
+             'P4#password is not the ticket stored by login')
+    ensure
+      p4.disconnect if p4.connected?
+    end
+  end
+
   def test_password
     puts "10 - Password"
     assert(p4, 'Failed to create Perforce client')
@@ -52,6 +82,10 @@ class TC_Password < Test::Unit::TestCase
     # Use a strong (8+ char) test password so r26.1 SBD's security=4 accepts it.
     test_password = 'P4Test!Pwd99'
 
+    # Default to pre-SBD behavior so the value is defined even if an
+    # exception is raised before the server-generation check below.
+    is_secure_by_default = false
+
     begin
       assert(p4.connect, 'Failed to connect to Perforce server')
       # Ticket file was swapped to an empty file above; re-login so the
@@ -59,10 +93,17 @@ class TC_Password < Test::Unit::TestCase
       # "must login explicitly" step for SBD servers.
       p4.password = SUPER_PASSWORD
       p4.run_login
+      # Capture the server generation while still connected -- Secure By
+      # Default (2026.1+) issues an extra ticket during its bootstrap flow
+      # that pre-SBD servers don't, so the expected ticket count differs by
+      # server version. See below where tickets.length is asserted.
+      server_info = p4.run('info').first
+      server_version = server_info&.[]('serverVersion').to_s
+      is_secure_by_default = server_version =~ /\/(\d{4})\.\d+(?:\.[^\/]+)?\/\d+/ && $1.to_i >= 2026
       assert(p4.fetch_user, 'Failed to fetch user record')
       assert(p4.run_password(SUPER_PASSWORD, test_password), 'Failed to set password')
       p4.password = test_password
-      assert(p4.password == test_password, 'Password not set correctly')
+      assert(p4._password2 == test_password, 'Password not set correctly')
       assert(p4.run_login, 'Failed to login to server')
       # Note: p4.password is set by the login above to the ticket.
       # Restore back to SUPER_PASSWORD so the bootstrap-set state is preserved.
@@ -100,7 +141,13 @@ class TC_Password < Test::Unit::TestCase
       p4.disconnect
     end
     tickets = p4.run_tickets
-    assert_equal(2, tickets.length, 'Unexpected number of tickets found.')
+    # p4d 2026.1+ (Secure By Default) issues an extra ticket during the SBD
+    # bootstrap flow that pre-SBD servers (2025.2 and earlier) do not, where
+    # foo:bar's login does not persist a ticket entry. Assert the exact count
+    # expected for the connected server generation -- not a lower bound, which
+    # would silently mask a regression if ticket-writing broke on 2026.1+.
+    expected_tickets = is_secure_by_default ? 2 : 1
+    assert_equal(expected_tickets, tickets.length, 'Unexpected number of tickets found.')
     tickets.each do
       |ticket|
       assert_kind_of(Hash, ticket, 'Ticket entry is not a Hash object')

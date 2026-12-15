@@ -81,21 +81,24 @@ extern "C"
 
 static void p4_free( P4ClientApi *p4 )
 {
-    delete p4;
+    if( p4 )
+	delete p4;
 }
 
 static void p4_mark( P4ClientApi *p4 )
 {
-    p4->GCMark();
+    if( p4 )
+	p4->GCMark();
 }
 
 static VALUE p4_new( VALUE pClass )
 {
     VALUE  	argv[ 1 ];
+    VALUE	self = Data_Wrap_Struct( pClass, p4_mark, p4_free, 0 );
     P4ClientApi	*p4 = new P4ClientApi();
-    VALUE	self;
 
-    self = Data_Wrap_Struct( pClass, p4_mark, p4_free, p4 );
+    DATA_PTR( self ) = p4;
+    p4->InitResults();
     rb_obj_call_init( self, 0, argv );
     return self;
 }
@@ -451,6 +454,14 @@ static VALUE p4_get_password( VALUE self )
     return P4Utils::ruby_string( passwd.Text() );
 }
 
+static VALUE p4_get_password2( VALUE self )
+{
+    P4ClientApi	*p4;
+    Data_Get_Struct( self, P4ClientApi, p4 );
+    StrPtr passwd = p4->GetPassword2();
+    return P4Utils::ruby_string( passwd.Text() );
+}
+
 static VALUE p4_set_password( VALUE self, VALUE passwd )
 {
     P4ClientApi	*p4;
@@ -458,6 +469,34 @@ static VALUE p4_set_password( VALUE self, VALUE passwd )
     p4->SetPassword( StringValuePtr( passwd ) );
     return Qtrue;
 }
+
+#ifdef HAVE_P4API_2026_2
+static VALUE p4_set_access_token( VALUE self, VALUE token )
+{
+    P4ClientApi	*p4;
+    Data_Get_Struct( self, P4ClientApi, p4 );
+    p4->SetAccessToken( token == Qnil ? "" : StringValuePtr( token ) );
+    return Qtrue;
+}
+
+static VALUE p4_get_rpc_retries( VALUE self )
+{
+    P4ClientApi	*p4;
+    Data_Get_Struct( self, P4ClientApi, p4 );
+    return INT2NUM( p4->GetRPCRetries() );
+}
+
+static VALUE p4_set_rpc_retries( VALUE self, VALUE retries )
+{
+    P4ClientApi	*p4;
+    Data_Get_Struct( self, P4ClientApi, p4 );
+    int n = NUM2INT( retries );
+    if( n < 0 )
+	rb_raise( eP4, "rpc_retries can't be negative." );
+    p4->SetRPCRetries( n );
+    return Qtrue;
+}
+#endif
 
 static VALUE p4_get_port( VALUE self )
 {
@@ -684,21 +723,38 @@ static VALUE p4_run( VALUE self, VALUE args )
     char *cmd = StringValuePtr( v );
     argc = NUM2INT( rb_funcall( flatArgs, idLength, 0 ) );
 
-    // Allocate storage on the stack so it's automatically reclaimed
-    // when we exit.
-    char **p4args = RB_ALLOC_N( char *, argc + 1 );
+    VALUE keep = rb_ary_new_capa( argc );
+    long bytes = 1;
 
-    // Copy the args across
     for ( i = 0; i < argc; i++ )
     {
 	VALUE	entry = rb_ary_entry( flatArgs, i );
-	VALUE	v = rb_funcall( entry, idTo_S, 0 );
-	p4args[ i ] = StringValuePtr( v );
+	VALUE	s = rb_funcall( entry, idTo_S, 0 );
+	StringValue( s );
+	rb_ary_push( keep, s );
+	bytes += RSTRING_LEN( s ) + 1;
+    }
+
+    VALUE argvBuf;
+    VALUE textBuf;
+    char **p4args = ALLOCV_N( char *, argvBuf, argc + 1 );
+    char *text = ALLOCV_N( char, textBuf, bytes );
+
+    for ( i = 0; i < argc; i++ )
+    {
+	VALUE	s = RARRAY_AREF( keep, i );
+	long	n = RSTRING_LEN( s );
+	memcpy( text, RSTRING_PTR( s ), n );
+	text[ n ] = 0;
+	p4args[ i ] = text;
+	text += n + 1;
     }
     p4args[ i ] = 0;
 
-    // Run the command
     VALUE res =  p4->Run( cmd, argc, p4args );
+    ALLOCV_END( textBuf );
+    ALLOCV_END( argvBuf );
+    RB_GC_GUARD( v );
     return res;
 }
 
@@ -833,6 +889,13 @@ static VALUE p4_set_handler( VALUE self, VALUE handler )
     Data_Get_Struct( self, P4ClientApi, p4 );
     p4->SetHandler( handler );
     return Qtrue;
+}
+
+static VALUE p4_set_break( VALUE self, VALUE keepAlive )
+{
+    P4ClientApi	*p4;
+    Data_Get_Struct( self, P4ClientApi, p4 );
+    return p4->SetBreak( keepAlive );
 }
 
 /*******************************************************************************
@@ -1108,6 +1171,9 @@ static VALUE p4map_join( VALUE pClass, VALUE left, VALUE right )
     VALUE 	m;
     VALUE  	argv[ 1 ];
 
+    if( !rb_obj_is_kind_of( left, cP4Map ) || !rb_obj_is_kind_of( right, cP4Map ) )
+	rb_raise( rb_eTypeError, "P4::Map.join needs two P4::Map objects" );
+
     Data_Get_Struct( left,  P4MapMaker, l );
     Data_Get_Struct( right, P4MapMaker, r );
 
@@ -1176,6 +1242,20 @@ static VALUE p4map_insert( int argc, VALUE *argv, VALUE self )
     }
     return self;
 }
+
+static VALUE p4map_set_case_sensitivity( VALUE self, VALUE sensitive )
+{
+    P4MapMaker *	m = 0;
+
+    if( sensitive != Qtrue && sensitive != Qfalse )
+	rb_raise( rb_eTypeError, "wrong argument type %s (expected true or false)",
+		rb_obj_classname( sensitive ) );
+
+    Data_Get_Struct( self, P4MapMaker, m );
+    m->SetCaseSensitivity( sensitive == Qtrue );
+    return self;
+}
+
 static VALUE p4map_clear( VALUE self )
 {
     P4MapMaker *	m = 0;
@@ -1385,6 +1465,12 @@ void	Init_P4()
     rb_define_method( cP4, "p4config_file",RUBY_METHOD_FUNC(p4_get_p4config),0);
     rb_define_method( cP4, "password", RUBY_METHOD_FUNC(p4_get_password), 0 );
     rb_define_method( cP4, "password=", RUBY_METHOD_FUNC(p4_set_password), 1 );
+    rb_define_method( cP4, "_password2", RUBY_METHOD_FUNC(p4_get_password2), 0 );
+#ifdef HAVE_P4API_2026_2
+    rb_define_method( cP4, "access_token=", RUBY_METHOD_FUNC(p4_set_access_token), 1 );
+    rb_define_method( cP4, "rpc_retries", RUBY_METHOD_FUNC(p4_get_rpc_retries), 0 );
+    rb_define_method( cP4, "rpc_retries=", RUBY_METHOD_FUNC(p4_set_rpc_retries), 1 );
+#endif
     rb_define_method( cP4, "port", 	RUBY_METHOD_FUNC(p4_get_port)    , 0 );
     rb_define_method( cP4, "port=", 	RUBY_METHOD_FUNC(p4_set_port)    , 1 );
     rb_define_method( cP4, "prog", 	RUBY_METHOD_FUNC(p4_get_prog)    , 0 );
@@ -1444,6 +1530,7 @@ void	Init_P4()
     // Support for OutputHandler
     rb_define_method( cP4, "handler", RUBY_METHOD_FUNC(p4_get_handler), 0);
     rb_define_method( cP4, "handler=", RUBY_METHOD_FUNC(p4_set_handler), 1);
+    rb_define_method( cP4, "set_break", RUBY_METHOD_FUNC(p4_set_break), 1);
 
     // Support for Progress API
     rb_define_method( cP4, "progress", RUBY_METHOD_FUNC(p4_get_progress), 0);
@@ -1495,6 +1582,7 @@ void	Init_P4()
     rb_define_method( cP4Map, "empty?", RUBY_METHOD_FUNC(p4map_empty),0);
     rb_define_method( cP4Map, "translate", RUBY_METHOD_FUNC(p4map_trans),-1);
     rb_define_method( cP4Map, "reverse", RUBY_METHOD_FUNC(p4map_reverse),0);
+    rb_define_method( cP4Map, "set_case_sensitivity", RUBY_METHOD_FUNC(p4map_set_case_sensitivity),1);
     rb_define_method( cP4Map, "includes?", RUBY_METHOD_FUNC(p4map_includes),1);
     rb_define_method( cP4Map, "lhs", RUBY_METHOD_FUNC(p4map_lhs),0);
     rb_define_method( cP4Map, "rhs", RUBY_METHOD_FUNC(p4map_rhs),0);

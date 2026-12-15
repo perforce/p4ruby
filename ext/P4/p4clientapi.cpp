@@ -46,6 +46,7 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <p4/debug.h>
 #include "p4result.h"
 #include "p4rubydebug.h"
+#include "p4rubyconf.h"
 #include "clientuserruby.h"
 #include "specmgr.h"
 #include "p4clientapi.h"
@@ -64,7 +65,9 @@ P4ClientApi::P4ClientApi() : ui( &specMgr )
 {
     debug = 0;
     server2 = 0;
+    rpcRetries = 0;
     depth = 0;
+    breakInstalled = false;
     exceptionLevel = 2;
     maxResults = 0;
     maxScanRows = 0;
@@ -73,6 +76,8 @@ P4ClientApi::P4ClientApi() : ui( &specMgr )
     apiLevel = atoi( P4Tag::l_client );
     enviro = new Enviro;
     prog = "unnamed p4ruby script";
+
+    ui.SetClientApi( &client );
 
     client.SetProtocol( "specstring", "" );
 
@@ -119,6 +124,7 @@ P4ClientApi::~P4ClientApi()
     if ( IsConnected() )
     {
 	Error e;
+	client.SetBreak( NULL );
 	client.Final( &e );
 	// Ignore errors
     }
@@ -233,6 +239,15 @@ P4ClientApi::SetTrustFile( const char *p )
     trustFile = p;
 }
 
+#ifdef HAVE_P4API_2026_2
+void
+P4ClientApi::SetAccessToken( const char *t )
+{
+    StrRef token( t );
+    client.SetAccessToken( &token );
+}
+#endif
+
 void
 P4ClientApi::SetDebug( int d )
 {
@@ -294,6 +309,9 @@ P4ClientApi::Connect()
     if ( P4RDB_COMMANDS )
 	fprintf( stderr, "[P4] Connecting to Perforce\n" );
 
+    if ( depth )
+	rb_raise( eP4, "[P4#connect] Can't connect while a command is running." );
+
     if ( IsConnected() )
     {
 	rb_warn( "P4#connect - Perforce client already connected!" );
@@ -306,29 +324,51 @@ P4ClientApi::Connect()
 VALUE
 P4ClientApi::ConnectOrReconnect()
 {
+    Error	e;
+
+    if ( InitConnection( &e ) )
+	return Qtrue;
+
+    if ( exceptionLevel )
+	Except( "P4#connect", &e );
+
+    return Qfalse;
+}
+
+int
+P4ClientApi::InitConnection( Error *e )
+{
     if ( IsTrackMode() )
 	client.SetProtocol( "track", "" );
 
-    Error	e;
-
     ResetFlags();
-    client.Init( &e );
-    if ( e.Test() && exceptionLevel )
-	Except( "P4#connect", &e );
+    client.Init( e );
 
-    if ( e.Test() )
-	return Qfalse;
-
-    // If a handler is defined, reset the break functionality
-    // for the KeepAlive function
-
-    if( ui.GetHandler() != Qnil )
-    {
-	client.SetBreak( &ui );
-    }
+    if ( e->Test() )
+	return 0;
 
     SetConnected();
-    return Qtrue;
+    UpdateBreak( true );
+    return 1;
+}
+
+void
+P4ClientApi::UpdateBreak( bool force )
+{
+    if( !IsConnected() )
+	return;
+
+    bool wanted = ui.GetHandler() != Qnil || ui.HasKeepAlive()
+		|| ui.GetProgress() != Qnil;
+
+    if( depth && !wanted )
+	return;
+
+    if( !force && wanted == breakInstalled )
+	return;
+
+    client.SetBreak( wanted ? &ui : NULL );
+    breakInstalled = wanted;
 }
 
 
@@ -341,12 +381,16 @@ P4ClientApi::Disconnect()
     if ( P4RDB_COMMANDS )
 	fprintf( stderr, "[P4] Disconnect\n" );
 
+    if ( depth )
+	rb_raise( eP4, "[P4#disconnect] Can't disconnect while a command is running." );
+
     if ( !IsConnected() )
     {
 	rb_warn( "P4#disconnect - not connected" );
 	return Qtrue;
     }
     Error	e;
+    client.SetBreak( NULL );
     client.Final( &e );
     ResetFlags();
 
@@ -500,18 +544,34 @@ P4ClientApi::Run( const char *cmd, int argc, char * const *argv )
     // Tell the UI which command we're running.
     ui.SetCommand( cmd );
 
+    int fatals = client.GetFatals();
     depth++;
+#ifdef HAVE_P4API_2026_2
+    client.SetRPCRetries( rpcRetries );
+#endif
+    ui.StartRun( rpcRetries > 0 );
     RunCmd( cmd, &ui, argc, argv );
+    ui.EndRun();
     depth--;
 
-    if( ui.GetHandler() != Qnil) {
-	if( client.Dropped() && ! ui.IsAlive() ) {
-	    Disconnect();
-	    ConnectOrReconnect();
+    UpdateBreak();
+
+    if( ( client.Dropped() && ui.IsCancelled() ) || client.GetFatals() > fatals ) {
+	if( ui.IsBreakCancelled() ) {
+	    Error cancelled;
+	    cancelled.Set( E_FAILED, "Command cancelled." );
+	    ui.GetResults().AddMessage( &cancelled );
 	}
+
+	Error closeErr;
+	client.Final( &closeErr );
+
+	Error reconnectErr;
+	if( ! InitConnection( &reconnectErr ) )
+	    ui.GetResults().AddMessage( &reconnectErr );
     }
 
-    ui.RaiseRubyException();
+    ui.RaisePendingException();
 
     P4Result &results = ui.GetResults();
 
@@ -713,12 +773,22 @@ P4ClientApi::SetHandler( VALUE handler )
 
     ui.SetHandler( handler );
 
-    if( handler == Qnil)
-	client.SetBreak(NULL);
-    else
-	client.SetBreak(&ui);
+    UpdateBreak();
 
     return Qtrue;
+}
+
+VALUE
+P4ClientApi::SetBreak( VALUE keepAlive )
+{
+    if ( P4RDB_COMMANDS )
+        fprintf( stderr, "[P4] Received break object\n" );
+
+    VALUE result = ui.SetKeepAlive( keepAlive );
+
+    UpdateBreak();
+
+    return result;
 }
 
 VALUE
@@ -726,7 +796,11 @@ P4ClientApi::SetProgress( VALUE progress ) {
     if ( P4RDB_COMMANDS )
         fprintf( stderr, "[P4] Received progress object\n" );
 
-    return ui.SetProgress( progress );
+    VALUE result = ui.SetProgress( progress );
+
+    UpdateBreak();
+
+    return result;
 }
 
 VALUE

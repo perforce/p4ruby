@@ -89,4 +89,118 @@ class TC_Maps < Test::Unit::TestCase
     assert_equal( p, "//ws/space 3/foo" )
 
   end
+
+  def test_map_case_sensitive
+    map = P4::Map.new
+    map.set_case_sensitivity( false )
+    map.set_case_sensitivity( true )
+    map.insert( "//Depot/... //Client/..." )
+    assert_equal( "//Client/File.txt", map.translate( "//Depot/File.txt" ) )
+    assert_nil( map.translate( "//depot/File.txt" ) )
+  end
+
+  def test_map_case_insensitive
+    map = P4::Map.new
+    map.set_case_sensitivity( true )
+    map.set_case_sensitivity( false )
+    map.insert( "//Depot/... //Client/..." )
+    assert_equal( "//Client/File.txt", map.translate( "//Depot/File.txt" ) )
+    assert_equal( "//Client/File.txt", map.translate( "//depot/File.txt" ) )
+  end
+
+  def test_map_case_sensitivity_takes_only_true_or_false
+    map = P4::Map.new
+    [ nil, 0, 1, "yes" ].each do |value|
+      assert_raise( TypeError ) { map.set_case_sensitivity( value ) }
+    end
+    assert_same( map, map.set_case_sensitivity( true ) )
+    assert_same( map, map.set_case_sensitivity( false ) )
+  end
+
+  def test_map_case_sensitivity_unset_follows_platform_default
+    map = P4::Map.new( [ "//Depot/... //Client/..." ] )
+    default = map.translate( "//depot/File.txt" ).nil?
+    assert_equal( default, map.reverse.translate( "//client/File.txt" ).nil? )
+    b = P4::Map.new( [ "//Client/... /Workspace/..." ] )
+    rev = P4::Map.join( map, b ).reverse
+    assert_equal( default, rev.translate( "/workspace/File.txt" ).nil? )
+  end
+
+  def test_map_case_sensitivity_after_insert
+    [ true, false ].each do |sensitive|
+      map = P4::Map.new( [ "//Depot/... //Client/..." ] )
+      map.set_case_sensitivity( !sensitive )
+      map.set_case_sensitivity( sensitive )
+      assert_equal( "//Client/File.txt", map.translate( "//Depot/File.txt" ) )
+      assert_equal( sensitive ? nil : "//Client/File.txt",
+                    map.translate( "//depot/File.txt" ) )
+    end
+  end
+
+  def test_map_reverse_keeps_case_sensitivity
+    [ true, false ].each do |sensitive|
+      map = P4::Map.new
+      map.set_case_sensitivity( !sensitive )
+      map.set_case_sensitivity( sensitive )
+      map.insert( "//Depot/... //Client/..." )
+      rev = map.reverse
+      assert_equal( "//Depot/File.txt", rev.translate( "//Client/File.txt" ) )
+      assert_equal( sensitive ? nil : "//Depot/File.txt",
+                    rev.translate( "//client/File.txt" ) )
+    end
+  end
+
+  def test_map_join_keeps_case_sensitivity
+    [ true, false ].each do |sensitive|
+      a = P4::Map.new
+      a.set_case_sensitivity( !sensitive )
+      a.set_case_sensitivity( sensitive )
+      a.insert( "//Depot/... //Client/..." )
+      b = P4::Map.new
+      b.set_case_sensitivity( !sensitive )
+      b.set_case_sensitivity( sensitive )
+      b.insert( "//Client/... /Workspace/..." )
+      join = P4::Map.join( a, b )
+      assert_equal( "/Workspace/File.txt", join.translate( "//Depot/File.txt" ) )
+      assert_equal( sensitive ? nil : "/Workspace/File.txt",
+                    join.translate( "//depot/File.txt" ) )
+      join.insert( "//Other/... /Other/..." )
+      assert_equal( "/Other/File.txt", join.translate( "//Other/File.txt" ) )
+      assert_equal( sensitive ? nil : "/Other/File.txt",
+                    join.translate( "//other/File.txt" ) )
+      rev = join.reverse
+      assert_equal( "//Depot/File.txt", rev.translate( "/Workspace/File.txt" ) )
+      assert_equal( sensitive ? nil : "//Depot/File.txt",
+                    rev.translate( "/workspace/File.txt" ) )
+    end
+  end
+
+  def test_map_join_follows_left_map_case_sensitivity
+    [ true, false ].each do |sensitive|
+      a = P4::Map.new
+      a.set_case_sensitivity( !sensitive )
+      a.set_case_sensitivity( sensitive )
+      a.insert( "//Depot/... //Client/..." )
+      b = P4::Map.new( [ "//Client/... /Workspace/..." ] )
+      rev = P4::Map.join( a, b ).reverse
+      assert_equal( "//Depot/File.txt", rev.translate( "/Workspace/File.txt" ) )
+      assert_equal( sensitive ? nil : "//Depot/File.txt",
+                    rev.translate( "/workspace/File.txt" ) )
+      b.set_case_sensitivity( !sensitive )
+      join = P4::Map.join( a, b )
+      assert_equal( sensitive ? nil : "/Workspace/File.txt",
+                    join.translate( "//depot/File.txt" ) )
+      rev = join.reverse
+      assert_equal( sensitive ? nil : "//Depot/File.txt",
+                    rev.translate( "/workspace/File.txt" ) )
+    end
+  end
+
+  def test_map_join_rejects_non_map_arguments
+    map = P4::Map.new( [ "//depot/... //ws/..." ] )
+    [ [ P4.new, map ], [ map, P4.new ] ].each do
+      |left, right|
+      assert_raise( TypeError ) { P4::Map.join( left, right ) }
+    end
+  end
 end

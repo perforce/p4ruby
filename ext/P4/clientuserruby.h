@@ -39,12 +39,15 @@
  * ClientUserRuby - the user interface part. Gets responses from the Perforce
  * server, and converts the data to Ruby form for returning to the caller.
  ******************************************************************************/
+#include <p4/vararray.h>
+
 class SpecMgr;
 class ClientProgress;
 
 class ClientUserRuby: public ClientUser, public ClientSSO, public KeepAlive {
 public:
 	ClientUserRuby(SpecMgr *s);
+	~ClientUserRuby();
 
 	// Client User methods overridden here
 	void OutputText(const char *data, int length);
@@ -79,8 +82,6 @@ public:
 	}
 	int ErrorCount();
 	void Reset();
-
-	void RaiseRubyException();
 
 	// GC support
 	void GCMark();
@@ -117,17 +118,41 @@ public:
 		return ssoHandler;
 	}
 
-	// override from KeepAlive
-	virtual int IsAlive() {
-		return alive;
+	VALUE SetKeepAlive( VALUE k );
+	bool HasKeepAlive() {
+		return keepAlive != Qnil;
 	}
+	bool IsCancelled() {
+		return !alive;
+	}
+	bool IsBreakCancelled() {
+		return breakCancelled;
+	}
+	void SetPendingException(int state);
+	bool HasPendingException() {
+		return pendingState != 0;
+	}
+	void RaisePendingException();
+
+	void SetClientApi( ClientApi *c ) {
+		clientApi = c;
+	}
+	void StartRun( bool retries );
+	void EndRun();
+
+	// override from KeepAlive
+	virtual int IsAlive();
 
 private:
 	VALUE MkMergeInfo(ClientMerge *m, StrPtr &hint);
 	VALUE MkActionMergeInfo(ClientResolveA *m, StrPtr &hint);
 	void ProcessOutput(const char * method, VALUE data);
 	void ProcessMessage(Error * e);
+	void ReportMessage(Error * e);
+	void ClearHeldErrors(VarArray & held);
 	bool CallOutputMethod(const char * method, VALUE data);
+	void ConvertInput(StrBuf *strbuf, Error *e);
+	static VALUE CallConvertInput(VALUE call);
 	VALUE SetSSOResult( VALUE i );
 	ClientSSOStatus CallSSOMethod(VALUE vars, int maxLength, StrBuf &result);
 
@@ -143,10 +168,19 @@ private:
 	VALUE progress;
 	VALUE cProgress;
 	VALUE cSSOHandler;
+	VALUE keepAlive;
+	VALUE pendingExcept;
+	int pendingState;
+	bool breakCancelled;
+	VALUE runInput;
+	ClientApi * clientApi;
+	bool retryRun;
+	bool attemptRefused;
+	VarArray attemptErrors;
+	VarArray finishedAttemptErrors;
 	int debug;
 	int apiLevel;
 	int alive;
-	int rubyExcept;
 	bool track;
 	
 	// SSO handler support

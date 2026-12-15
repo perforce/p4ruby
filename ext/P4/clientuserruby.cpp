@@ -38,6 +38,7 @@
 #include <ruby.h>
 #include "undefdups.h"
 #include <p4/clientapi.h>
+#include <p4/msgrpc.h>
 #include <p4/strtable.h>
 #include <p4/clientprog.h>
 #include <p4/spec.h>
@@ -88,7 +89,14 @@ ClientUserRuby::ClientUserRuby(SpecMgr *s) {
 	mergeResult = Qnil;
 	handler = Qnil;
 	progress = Qnil;
-	rubyExcept = 0;
+	keepAlive = Qnil;
+	pendingExcept = Qnil;
+	pendingState = 0;
+	breakCancelled = false;
+	runInput = Qnil;
+	clientApi = NULL;
+	retryRun = false;
+	attemptRefused = false;
 	alive = 1;
 	track = false;
     	SetSSOHandler( new SSOShim( this ) );
@@ -109,12 +117,126 @@ ClientUserRuby::ClientUserRuby(SpecMgr *s) {
 	cSSOHandler = rb_const_get_at(cP4, idP4SSO);
 }
 
+ClientUserRuby::~ClientUserRuby() {
+	ClearHeldErrors(attemptErrors);
+	ClearHeldErrors(finishedAttemptErrors);
+}
+
+void ClientUserRuby::ClearHeldErrors(VarArray & held) {
+	for (int i = 0; i < held.Count(); i++)
+		delete (Error *) held.Get(i);
+	held.Clear();
+}
+
+void ClientUserRuby::StartRun(bool retries) {
+	ClearHeldErrors(attemptErrors);
+	ClearHeldErrors(finishedAttemptErrors);
+	attemptRefused = false;
+	retryRun = retries;
+	runInput = Qnil;
+	if (retryRun)
+		runInput = RB_TYPE_P(input, T_ARRAY) ? rb_ary_dup(input) : input;
+}
+
+void ClientUserRuby::EndRun() {
+	if (!retryRun) return;
+
+	retryRun = false;
+	input = Qnil;
+	runInput = Qnil;
+
+	for (int i = 0; i < finishedAttemptErrors.Count(); i++)
+		ReportMessage((Error *) finishedAttemptErrors.Get(i));
+	for (int i = 0; i < attemptErrors.Count(); i++)
+		ReportMessage((Error *) attemptErrors.Get(i));
+
+	ClearHeldErrors(finishedAttemptErrors);
+	ClearHeldErrors(attemptErrors);
+}
+
+static bool IsException(VALUE v) {
+	return !RB_SPECIAL_CONST_P(v) && RB_BUILTIN_TYPE(v) == RUBY_T_OBJECT
+			&& RTEST(rb_obj_is_kind_of(v, rb_eException));
+}
+
 void ClientUserRuby::Reset() {
 	results.Reset();
-	rubyExcept = 0;
 	// Leave input alone.
 
 	alive = 1;
+	breakCancelled = false;
+	if (pendingState && !IsException(pendingExcept)) rb_set_errinfo(Qnil);
+	pendingState = 0;
+	pendingExcept = Qnil;
+}
+
+static VALUE CallKeepAlive(VALUE keepAlive) {
+	ID isAlive = rb_intern("is_alive");
+	if (rb_respond_to(keepAlive, isAlive))
+		return rb_funcall(keepAlive, isAlive, 0);
+	return rb_funcall(keepAlive, rb_intern("call"), 0);
+}
+
+int ClientUserRuby::IsAlive() {
+	if (!alive || keepAlive == Qnil) return alive;
+
+	int excepted = 0;
+	VALUE result = rb_protect(CallKeepAlive, keepAlive, &excepted);
+
+	if (excepted) {
+		SetPendingException(excepted);
+		breakCancelled = true;
+	} else if (!RTEST(result)
+			|| (FIXNUM_P(result) && FIX2LONG(result) == 0)) {
+		alive = 0;
+		breakCancelled = true;
+	}
+
+	return alive;
+}
+
+VALUE ClientUserRuby::SetKeepAlive(VALUE k) {
+	if (P4RDB_CALLS) fprintf(stderr, "[P4] SetKeepAlive()\n");
+
+	if (Qnil != k && !rb_respond_to(k, rb_intern("is_alive"))
+			&& !rb_respond_to(k, rb_intern("call"))) {
+		rb_raise(rb_eTypeError, "The break must respond to is_alive or call");
+		return Qfalse;
+	}
+
+	keepAlive = k;
+
+	return Qtrue;
+}
+
+void ClientUserRuby::SetPendingException(int state) {
+	VALUE err = rb_errinfo();
+	if (!pendingState) {
+		pendingState = state;
+		pendingExcept = err;
+	}
+	if (IsException(err)) rb_set_errinfo(Qnil);
+	alive = 0;
+}
+
+static VALUE ToReplyString(VALUE r) {
+	return rb_string_value(&r);
+}
+
+static VALUE WarnInvalidReply(VALUE msg) {
+	rb_warn("%s", StringValueCStr(msg));
+	return Qnil;
+}
+
+void ClientUserRuby::RaisePendingException() {
+	if (!pendingState) return;
+
+	int s = pendingState;
+	VALUE e = pendingExcept;
+	pendingState = 0;
+	pendingExcept = Qnil;
+	if (IsException(e)) rb_exc_raise(e);
+	rb_jump_tag(s);
 }
 
 void ClientUserRuby::SetApiLevel(int l) {
@@ -123,17 +245,31 @@ void ClientUserRuby::SetApiLevel(int l) {
 }
 
 void ClientUserRuby::Finished() {
+	if (retryRun) {
+		ClearHeldErrors(finishedAttemptErrors);
+		for (int i = 0; i < attemptErrors.Count(); i++)
+			finishedAttemptErrors.Put(attemptErrors.Get(i));
+		attemptErrors.Clear();
+
+#ifdef HAVE_P4API_2026_2
+		if (clientApi
+				&& (!alive || (!attemptRefused && clientApi->Dropped())))
+			clientApi->SetRPCRetries(0);
+#endif
+
+		if (attemptRefused) {
+			attemptRefused = false;
+			input = RB_TYPE_P(runInput, T_ARRAY) ? rb_ary_dup(runInput) : runInput;
+			return;
+		}
+	}
+
 	// Reset input coz we should be done with it now. Keeping hold of
 	// it just prevents GC from sweeping it if possible
 	if (P4RDB_CALLS && input != Qnil)
 		fprintf(stderr, "[P4] Cleaning up saved input\n");
 
 	input = Qnil;
-}
-
-void ClientUserRuby::RaiseRubyException() {
-	if (!rubyExcept) return;
-	rb_jump_tag(rubyExcept);
 }
 
 /*
@@ -144,7 +280,7 @@ void ClientUserRuby::RaiseRubyException() {
 // false if the output is handled and should be ignored
 static VALUE CallMethod(VALUE data) {
 	VALUE *args = reinterpret_cast<VALUE *>(data);
-	return rb_funcall(args[0], (ID) args[1], 1, args[2]);
+	return INT2NUM(NUM2INT(rb_funcall(args[0], (ID) args[1], 1, args[2])));
 }
 
 bool ClientUserRuby::CallOutputMethod(const char * method, VALUE data) {
@@ -159,8 +295,8 @@ bool ClientUserRuby::CallOutputMethod(const char * method, VALUE data) {
 
 	VALUE result = rb_protect(CallMethod, (VALUE) args, &excepted);
 
-	if (excepted) { // exception thrown
-		alive = 0;
+	if (excepted) {
+		SetPendingException(excepted);
 	} else {
 		int a = NUM2INT(result);
 
@@ -179,14 +315,28 @@ bool ClientUserRuby::CallOutputMethod(const char * method, VALUE data) {
 }
 
 void ClientUserRuby::ProcessOutput(const char * method, VALUE data) {
-	if (this->handler != Qnil) {
+	if (this->handler != Qnil && !pendingState) {
 		if (CallOutputMethod(method, data)) results.AddOutput(data);
 	} else
 		results.AddOutput(data);
 }
 
 void ClientUserRuby::ProcessMessage(Error * e) {
-	if (this->handler != Qnil) {
+#ifdef HAVE_P4API_2026_2
+	if (retryRun && (attemptRefused || e->CheckIds(MsgRpc::RateLimit))) {
+		Error * held = new Error;
+		*held = *e;
+		attemptErrors.Put(held);
+		attemptRefused = true;
+		return;
+	}
+#endif
+
+	ReportMessage(e);
+}
+
+void ClientUserRuby::ReportMessage(Error * e) {
+	if (this->handler != Qnil && !pendingState) {
 		int s = e->GetSeverity();
 
 		if (s == E_EMPTY || s == E_INFO) {
@@ -421,6 +571,28 @@ void ClientUserRuby::InputData(StrBuf *strbuf, Error *e) {
 	if (P4RDB_CALLS)
 		fprintf(stderr, "[P4] InputData(). Using supplied input\n");
 
+	if (pendingState) {
+		e->Set(E_FAILED, "Input not read after an exception in a callback");
+		return;
+	}
+
+	void *args[3] = { this, strbuf, e };
+	int state = 0;
+	rb_protect(CallConvertInput, (VALUE) args, &state);
+	if (state) {
+		SetPendingException(state);
+		strbuf->Clear();
+		e->Set(E_FAILED, "Cannot convert input to a string");
+	}
+}
+
+VALUE ClientUserRuby::CallConvertInput(VALUE call) {
+	void **args = reinterpret_cast<void **>(call);
+	((ClientUserRuby *) args[0])->ConvertInput((StrBuf *) args[1], (Error *) args[2]);
+	return Qnil;
+}
+
+void ClientUserRuby::ConvertInput(StrBuf *strbuf, Error *e) {
 	VALUE inval = input;
 
 	if (Qtrue == rb_obj_is_kind_of(input, rb_cArray)) {
@@ -435,7 +607,7 @@ void ClientUserRuby::InputData(StrBuf *strbuf, Error *e) {
 	if (Qtrue == rb_obj_is_kind_of(inval, rb_cHash)) {
 		StrPtr * specDef = varList->GetVar("specdef");
 
-		specMgr->AddSpecDef(cmd.Text(), specDef->Text());
+		if (specDef) specMgr->AddSpecDef(cmd.Text(), specDef->Text());
 		specMgr->SpecToString(cmd.Text(), inval, *strbuf, e);
 		return;
 	}
@@ -464,10 +636,10 @@ void ClientUserRuby::Prompt(const StrPtr &msg, StrBuf &rsp, int noEcho,
 int ClientUserRuby::Resolve(ClientMerge *m, Error *e) {
 	if (P4RDB_CALLS) fprintf(stderr, "[P4] Resolve()\n");
 	//
-	// If rubyExcept is non-zero, we should skip any further
+	// If pendingState is non-zero, we should skip any further
 	//	resolves
 	//
-	if (rubyExcept) return CMS_QUIT;
+	if (pendingState) return CMS_QUIT;
 	//
 	// If no block has been passed, default to using the merger's resolve
 	//
@@ -512,7 +684,9 @@ int ClientUserRuby::Resolve(ClientMerge *m, Error *e) {
 	// some random longjmp() trashing the Perforce connection. If an
 	// exception is raised, we'll abort the merge.
 	//
-	r = rb_protect(rb_yield, mergeData, &rubyExcept);
+	int state = 0;
+	r = rb_protect(rb_yield, mergeData, &state);
+	if (state) SetPendingException(state);
 	
 	// Make sure the pointers held by the mergeData object are 
 	// invalidated. This makes sure we can't dereference a pointer to
@@ -522,7 +696,12 @@ int ClientUserRuby::Resolve(ClientMerge *m, Error *e) {
 	ID invalidate = rb_intern( "invalidate" );
 	rb_funcall(mergeData, invalidate, 0);
 
-	if (rubyExcept) return CMS_QUIT;
+	if (state) return CMS_QUIT;
+	r = rb_protect(ToReplyString, r, &state);
+	if (state) {
+		SetPendingException(state);
+		return CMS_QUIT;
+	}
 	reply = StringValuePtr(r);
 
 	if (reply == "ay")
@@ -540,7 +719,9 @@ int ClientUserRuby::Resolve(ClientMerge *m, Error *e) {
 	else {
 		StrBuf msg = "[P4] Invalid 'p4 resolve' response: ";
 		msg << reply;
-		rb_warn( "%s", msg.Text());
+		int wstate = 0;
+		rb_protect(WarnInvalidReply, P4Utils::ruby_string(msg.Text()), &wstate);
+		if (wstate) SetPendingException(wstate);
 	}
 
 	return CMS_QUIT;
@@ -550,10 +731,10 @@ int ClientUserRuby::Resolve(ClientResolveA *m, int preview, Error *e) {
 	if (P4RDB_CALLS) fprintf(stderr, "[P4] Resolve(Action)\n");
 
 	//
-	// If rubyExcept is non-zero, we should skip any further
+	// If pendingState is non-zero, we should skip any further
 	//	resolves
 	//
-	if (rubyExcept) return CMS_QUIT;
+	if (pendingState) return CMS_QUIT;
 
 	//
 	// If no block has been passed, default to using the merger's resolve
@@ -601,9 +782,19 @@ int ClientUserRuby::Resolve(ClientResolveA *m, int preview, Error *e) {
 	// some random longjmp() trashing the Perforce connection. If an
 	// exception is raised, we'll abort the merge.
 	//
-	r = rb_protect(rb_yield, mergeData, &rubyExcept);
-	if (rubyExcept) return CMS_QUIT;
+	int state = 0;
+	r = rb_protect(rb_yield, mergeData, &state);
+	if (state) SetPendingException(state);
 
+	ID invalidate = rb_intern( "invalidate" );
+	rb_funcall(mergeData, invalidate, 0);
+
+	if (state) return CMS_QUIT;
+	r = rb_protect(ToReplyString, r, &state);
+	if (state) {
+		SetPendingException(state);
+		return CMS_QUIT;
+	}
 	reply = StringValuePtr(r);
 
 	if (reply == "ay")
@@ -621,7 +812,9 @@ int ClientUserRuby::Resolve(ClientResolveA *m, int preview, Error *e) {
 	else {
 		StrBuf msg = "[P4] Invalid 'p4 resolve' response: ";
 		msg << reply;
-		rb_warn("%s", msg.Text());
+		int wstate = 0;
+		rb_protect(WarnInvalidReply, P4Utils::ruby_string(msg.Text()), &wstate);
+		if (wstate) SetPendingException(wstate);
 	}
 	return CMS_QUIT;
 }
@@ -632,10 +825,10 @@ int ClientUserRuby::Resolve(ClientResolveA *m, int preview, Error *e) {
 ClientProgress* ClientUserRuby::CreateProgress(int type) {
 	if (P4RDB_CALLS) fprintf(stderr, "[P4] CreateProgress()\n");
 
-	if( progress == Qnil ) {
+	if( progress == Qnil || pendingState ) {
 		return NULL;
 	} else {
-		return new ClientProgressRuby( progress, type );
+		return new ClientProgressRuby( progress, type, this );
 	}
 }
 
@@ -718,7 +911,9 @@ VALUE ClientUserRuby::MkMergeInfo(ClientMerge *m, StrPtr &hint) {
 	VALUE cP4M = rb_const_get_at(cP4, idP4M);
 
 	P4MergeData *d = new P4MergeData(this, m, hint, info);
-	return d->Wrap(cP4M);
+	VALUE md = d->Wrap(cP4M);
+	RB_GC_GUARD(info);
+	return md;
 }
 
 VALUE ClientUserRuby::MkActionMergeInfo(ClientResolveA *m, StrPtr &hint) {
@@ -737,7 +932,9 @@ VALUE ClientUserRuby::MkActionMergeInfo(ClientResolveA *m, StrPtr &hint) {
 	VALUE cP4M = rb_const_get_at(cP4, idP4M);
 
 	P4MergeData *d = new P4MergeData(this, m, hint, info);
-	return d->Wrap(cP4M);
+	VALUE md = d->Wrap(cP4M);
+	RB_GC_GUARD(info);
+	return md;
 }
 
 //
@@ -753,6 +950,9 @@ void ClientUserRuby::GCMark() {
 	if (mergeResult != Qnil) rb_gc_mark( mergeResult);
 	if (handler != Qnil) rb_gc_mark( handler);
 	if (progress != Qnil) rb_gc_mark( progress );
+	if (keepAlive != Qnil) rb_gc_mark( keepAlive );
+	if (pendingExcept != Qnil) rb_gc_mark( pendingExcept );
+	if (runInput != Qnil) rb_gc_mark( runInput );
 	if (ssoResult != Qnil) rb_gc_mark( ssoResult );
 	if (ssoHandler != Qnil) rb_gc_mark( ssoHandler );
 	rb_gc_mark( cOutputHandler );
@@ -786,70 +986,86 @@ ClientUserRuby::SetRubySSOHandler(VALUE h) {
 
 // returns true if output should be reported
 // false if the output is handled and should be ignored
+struct SSOCall {
+	VALUE handler;
+	VALUE vars;
+	int maxLength;
+	ClientSSOStatus answer;
+	StrBuf *result;
+	int debug;
+};
+
 static VALUE CallMethodSSO(VALUE data) {
-	VALUE *args = reinterpret_cast<VALUE *>(data);
-	return rb_funcall(args[0], (ID) rb_intern("authorize"), 2, args[1], args[2]);
-}
+	SSOCall *c = reinterpret_cast<SSOCall *>(data);
+	int debug = c->debug;
+	VALUE res = rb_funcall(c->handler, (ID) rb_intern("authorize"), 2, c->vars,
+			INT2NUM( c->maxLength ));
 
-ClientSSOStatus
-ClientUserRuby::CallSSOMethod(VALUE vars, int maxLength, StrBuf &result) {
-	ClientSSOStatus answer = CSS_SKIP;
-	int excepted = 0;
-	result.Clear();
-
-	if (P4RDB_COMMANDS) fprintf(stderr, "[P4] CallSSOMethod\n");
-
-	// some wild hacks to satisfy the rb_protect method
-
-	VALUE args[3] = { ssoHandler, vars, INT2NUM( maxLength ) };
-
-	VALUE res = rb_protect(CallMethodSSO, (VALUE) args, &excepted);
-
-	if (excepted) { // exception thrown
-		alive = 0;
-		rb_jump_tag(excepted);
-	} else if( FIXNUM_P( res ) ) {
+	if( FIXNUM_P( res ) ) {
 		int a = NUM2INT(res);
 		if (P4RDB_COMMANDS)
 			fprintf(stderr, "[P4] CallSSOMethod returned %d\n", a);
 
 		if( a < CSS_PASS || a > CSS_SKIP )
 			rb_raise(eP4, "P4::SSOHandler::authorize returned out of range response");
-		answer = (ClientSSOStatus) a;
+		c->answer = (ClientSSOStatus) a;
 	} else if( Qtrue == rb_obj_is_kind_of(res, rb_cArray) ) {
 		VALUE resval1 = rb_ary_shift(res);
 		Check_Type( resval1, T_FIXNUM );
 		int a = NUM2INT(resval1);
 		if( a < CSS_PASS || a > CSS_SKIP )
 			rb_raise(eP4, "P4::SSOHandler::authorize returned out of range response");
-		answer = (ClientSSOStatus) a;
+		c->answer = (ClientSSOStatus) a;
 
 		VALUE resval2 = rb_ary_shift(res);
 		if( resval2 != Qnil )
 		{
 			Check_Type( resval2, T_STRING );
-			result.Set(StringValuePtr(resval2));
+			c->result->Set(StringValuePtr(resval2));
 			if (P4RDB_COMMANDS)
-				fprintf(stderr, "[P4] CallSSOMethod returned %d, %s\n", a, result.Text());
+				fprintf(stderr, "[P4] CallSSOMethod returned %d, %s\n", a, c->result->Text());
 		}
 
 	} else {
 		Check_Type( res, T_STRING );
-		answer = CSS_PASS;
+		c->answer = CSS_PASS;
 
-		result.Set(StringValuePtr(res));
+		c->result->Set(StringValuePtr(res));
 		if (P4RDB_COMMANDS)
-			fprintf(stderr, "[P4] CallSSOMethod returned %s\n", result.Text());
+			fprintf(stderr, "[P4] CallSSOMethod returned %s\n", c->result->Text());
 
 	}
 
-	return answer;
+	return Qnil;
+}
+
+ClientSSOStatus
+ClientUserRuby::CallSSOMethod(VALUE vars, int maxLength, StrBuf &result) {
+	int excepted = 0;
+	result.Clear();
+
+	if (P4RDB_COMMANDS) fprintf(stderr, "[P4] CallSSOMethod\n");
+
+	SSOCall c = { ssoHandler, vars, maxLength, CSS_SKIP, &result, debug };
+
+	rb_protect(CallMethodSSO, (VALUE) &c, &excepted);
+
+	if (excepted) {
+		SetPendingException(excepted);
+		result.Clear();
+		return CSS_FAIL;
+	}
+
+	return c.answer;
 }
 
 ClientSSOStatus
 ClientUserRuby::Authorize( StrDict &vars, int maxLength, StrBuf &strbuf )
 {
 	ssoVars.Clear();
+
+	if( pendingState )
+		return CSS_FAIL;
 
 	if( ssoHandler != Qnil )
 	{

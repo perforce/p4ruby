@@ -66,4 +66,11 @@ class TC_Enviro < Test::Unit::TestCase
     p4.set_evar('foo', 'bar')
     assert_equal(p4.evar('foo'), 'bar')
   end
+
+  def test_tickets_stay_in_test_root
+    tickets = File.expand_path(File.join(test_root, 'p4tickets'))
+    assert_equal(tickets, ENV['P4TICKETS'])
+    assert_equal(tickets, p4.ticket_file)
+    assert(File.exist?(tickets), 'The login in setup did not write the per-test tickets file')
+  end
 end

@@ -46,6 +46,7 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 P4MapMaker::P4MapMaker()
 {
     map = new MapApi;
+    caseMode = -1;
 }
 
 P4MapMaker::~P4MapMaker()
@@ -61,6 +62,9 @@ P4MapMaker::P4MapMaker( const P4MapMaker &m )
     int 	i;
 
     map = new MapApi;
+    caseMode = m.caseMode;
+    if( caseMode != -1 )
+	map->SetCaseSensitivity( (MapCase) caseMode );
     for( i = 0; i < m.map->Count(); i++ )
     {
 	s = m.map->GetLeft( i );
@@ -85,6 +89,7 @@ P4MapMaker::Join( P4MapMaker *l, P4MapMaker *r)
     delete m->map;
 
     m->map = MapApi::Join( l->map, r->map );
+    m->caseMode = l->caseMode;
     return m;
 }
 
@@ -193,6 +198,13 @@ P4MapMaker::Count()
 }
 
 void
+P4MapMaker::SetCaseSensitivity( int sensitive )
+{
+    caseMode = sensitive ? Sensitive : Insensitive;
+    map->SetCaseSensitivity( (MapCase) caseMode );
+}
+
+void
 P4MapMaker::Clear()
 {
     map->Clear();
@@ -205,6 +217,9 @@ P4MapMaker::Reverse()
     const StrPtr *	l;
     const StrPtr *	r;
     MapType		t;
+
+    if( caseMode != -1 )
+	nmap->SetCaseSensitivity( (MapCase) caseMode );
 
     for( int i = 0; i < map->Count(); i++ )
     {

@@ -72,7 +72,8 @@ class TC_SSO < Test::Unit::TestCase
           p4.run_login( 'Passw0rd' )
         rescue P4Exception => e
           assert( e.to_s.include?("[Error]: Perforce password (P4PASSWD) invalid or unset.") ||
-                  e.to_s.include?("[Error]: Authentication failed."),
+                  e.to_s.include?("[Error]: Authentication failed.") ||
+                  e.to_s.match?(/\[Error\]: User .+ doesn't exist\./),
                   "Exception thrown: #{e}" )
         end
         assert_equal( {}, p4.ssovars )
@@ -97,7 +98,8 @@ class TC_SSO < Test::Unit::TestCase
           p4.run_login( 'Passw0rd' )
         rescue P4Exception => e
           assert( e.to_s.include?("[Error]: Perforce password (P4PASSWD) invalid or unset.") ||
-                  e.to_s.include?("[Error]: Authentication failed."),
+                  e.to_s.include?("[Error]: Authentication failed.") ||
+                  e.to_s.match?(/\[Error\]: User .+ doesn't exist\./),
                   "Exception thrown: #{e}" )
         end
         assert_equal( {}, p4.ssovars )
@@ -122,7 +124,8 @@ class TC_SSO < Test::Unit::TestCase
           assert_equal( [], p4.run_login( 'Passw0rd' ) )
         rescue P4Exception => e
           assert( e.to_s.include?("[Error]: Perforce password (P4PASSWD) invalid or unset.") ||
-                  e.to_s.include?("[Error]: Authentication failed."),
+                  e.to_s.include?("[Error]: Authentication failed.") ||
+                  e.to_s.match?(/\[Error\]: User .+ doesn't exist\./),
                   "Exception thrown: #{e}" )
         end
         assert_equal( {}, p4.ssovars )

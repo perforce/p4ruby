@@ -41,58 +41,60 @@
 #include "p4utils.h"
 #include "p4/clientapi.h"
 #include "p4/clientprog.h"
+#include "p4/strtable.h"
+#include "p4result.h"
+#include "clientuserruby.h"
 #include "clientprogressruby.h"
 
 extern VALUE eP4;
 
-ClientProgressRuby::ClientProgressRuby(VALUE prog, int t) {
+struct ProgressCall {
+	VALUE obj;
+	const char *name;
+	int argc;
+	VALUE argv[2];
+};
+
+static VALUE CallProgressMethod(VALUE data) {
+	ProgressCall *c = reinterpret_cast<ProgressCall *>(data);
+	ID method = rb_intern(c->name);
+	if (!rb_respond_to(c->obj, method))
+		rb_raise(eP4, "P4::Progress#%s not implemented", c->name);
+	return rb_funcallv(c->obj, method, c->argc, c->argv);
+}
+
+static void Call(ClientUserRuby *ui, VALUE obj, const char *name, int argc,
+		VALUE a0, VALUE a1) {
+	if (ui->HasPendingException()) return;
+	ProgressCall c = { obj, name, argc, { a0, a1 } };
+	int state = 0;
+	rb_protect(CallProgressMethod, (VALUE) &c, &state);
+	if (state) ui->SetPendingException(state);
+}
+
+ClientProgressRuby::ClientProgressRuby(VALUE prog, int t, ClientUserRuby *u) {
 	progress = prog;
-	ID method = rb_intern("init");
-	VALUE type  = INT2NUM( t );
-	if (rb_respond_to(progress, method))
-		rb_funcall(progress, method, 1, type);
-	else
-		rb_raise(eP4, "P4::Progress#init not implemented");
+	ui = u;
+	Call(ui, progress, "init", 1, INT2NUM( t ), Qnil);
 }
 
 ClientProgressRuby::~ClientProgressRuby() {
 }
 
 void ClientProgressRuby::Description(const StrPtr *d, int u) {
-	ID method = rb_intern("description");
-	VALUE desc = P4Utils::ruby_string(d->Text());
-	VALUE units = INT2NUM( u );
-	if (rb_respond_to(progress, method))
-		rb_funcall(progress, method, 2, desc, units);
-	else
-		rb_raise(eP4, "P4::Progress#description not implemented");
+	if (ui->HasPendingException()) return;
+	Call(ui, progress, "description", 2, P4Utils::ruby_string(d->Text()), INT2NUM( u ));
 }
 
 void ClientProgressRuby::Total(long t) {
-	VALUE total = LONG2NUM( t );
-	ID method = rb_intern("total");
-	if (rb_respond_to(progress, method))
-		rb_funcall(progress, method, 1, total);
-	else
-		rb_raise(eP4, "P4::Progress#total not implemented");
+	Call(ui, progress, "total", 1, LONG2NUM( t ), Qnil);
 }
 
 int ClientProgressRuby::Update(long pos) {
-	VALUE position = LONG2NUM( pos );
-	ID method = rb_intern( "update" );
-	if( rb_respond_to(progress, method))
-		rb_funcall( progress, method, 1, position );
-	else
-		rb_raise(eP4, "P4::Progress#update not implemented");
-
+	Call(ui, progress, "update", 1, LONG2NUM( pos ), Qnil);
 	return 0;
 }
 
 void ClientProgressRuby::Done(int f) {
-	VALUE fail = INT2NUM( f );
-	ID method = rb_intern( "done" );
-	if( rb_respond_to(progress, method))
-		rb_funcall( progress, method, 1, fail );
-	else
-		rb_raise(eP4, "P4::Progress#done not implemented");
+	Call(ui, progress, "done", 1, INT2NUM( f ), Qnil);
 }

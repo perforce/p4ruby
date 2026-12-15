@@ -49,6 +49,7 @@ class P4MapMaker
 	void		Insert( VALUE l, VALUE r );
 
 	void		Reverse();
+	void		SetCaseSensitivity( int sensitive );
 	void		Clear();
 	int		Count();
 	VALUE		Translate( VALUE p, int fwd = 1 );
@@ -64,6 +65,7 @@ class P4MapMaker
     private:
 	void		SplitMapping( const StrPtr &in, StrBuf &l, StrBuf &r );
 	MapApi *	map;
+	int		caseMode;
 };
 
 

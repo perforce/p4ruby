@@ -358,4 +358,36 @@ Description:
       p4.disconnect
     end
   end
+
+  def test_spec_comment_roundtrip
+    assert( p4.connect, "Failed to connect to Perforce server" )
+
+    form_with_comments = "# First comment\n# Second comment\n\nBranch:\ttest_branch\nOwner:\ttest\nDescription:\n\ttest branch\nView:\n\t//depot/main/... //depot/rel/...\n"
+
+    spec = p4.parse_branch( form_with_comments )
+    assert_kind_of( P4::Spec, spec, "parse_branch should return a P4::Spec" )
+    assert_equal( "# First comment\n# Second comment\n", spec.comment, "Comments not preserved in spec" )
+
+    formatted = p4.format_branch( spec )
+    assert( formatted.start_with?("# First comment\n# Second comment\n"), "Comments not at start of formatted output" )
+    assert( formatted.include?("# First comment"), "First comment missing from formatted output" )
+    assert( formatted.include?("# Second comment"), "Second comment missing from formatted output" )
+
+    roundtrip_spec = p4.parse_branch( formatted )
+    assert_equal( spec.comment, roundtrip_spec.comment, "Comments not preserved byte-for-byte in round trip" )
+    roundtrip_formatted = p4.format_branch( roundtrip_spec )
+    original_comments = spec.comment
+    roundtrip_comments = roundtrip_spec.comment
+    assert_equal( original_comments, roundtrip_comments, "AC-3: Comments not preserved byte-for-byte" )
+
+    no_comment_form = "Branch:\ttest_branch\nOwner:\ttest\nDescription:\n\ttest branch\nView:\n\t//depot/main/... //depot/rel/...\n"
+    no_comment_spec = p4.parse_branch( no_comment_form )
+    assert_equal( "", no_comment_spec.comment, "No comments expected" )
+    no_comment_formatted = p4.format_branch( no_comment_spec )
+    # Verify no user comments are added (format_spec output has no comments by default)
+    assert( !no_comment_formatted.start_with?("#"), "No comments should be at start of output when spec.comment is empty" )
+
+  ensure
+    p4.disconnect
+  end
 end

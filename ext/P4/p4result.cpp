@@ -45,19 +45,17 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 P4Result::P4Result()
 {
-    output = rb_ary_new();
-    warnings = rb_ary_new();
-    errors = rb_ary_new();
-    messages = rb_ary_new();
-    track = rb_ary_new();
+    output = Qnil;
+    warnings = Qnil;
+    errors = Qnil;
+    messages = Qnil;
+    track = Qnil;
     apiLevel = atoi( P4Tag::l_client );
     ID	idP4 	= rb_intern( "P4" );
     ID	idP4Msg	= rb_intern( "Message" );
 
     VALUE cP4	= rb_const_get_at( rb_cObject, idP4 );
     cP4Msg	= rb_const_get_at( cP4, idP4Msg );
-
-    Reset();
 }
 
 

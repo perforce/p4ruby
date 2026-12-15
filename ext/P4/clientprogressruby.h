@@ -35,9 +35,11 @@
  *
  ******************************************************************************/
 
+class ClientUserRuby;
+
 class ClientProgressRuby : public ClientProgress {
 public:
-	ClientProgressRuby( VALUE prog, int t );
+	ClientProgressRuby( VALUE prog, int t, ClientUserRuby *u );
 	virtual ~ClientProgressRuby();
 
 public:
@@ -49,4 +51,5 @@ public:
 
 private:
     VALUE	progress;
+    ClientUserRuby *ui;
 };

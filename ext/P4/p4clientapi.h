@@ -83,6 +83,7 @@ public:
     VALUE SetEnv( const char *var, const char *val );
     void SetLanguage( const char *l )	{ client.SetLanguage( l );	}
     void SetPassword( const char *p )	{ client.SetPassword( p );	}
+    void SetAccessToken( const char *t );
     void SetPort( const char *p )	{ client.SetPort( p );		}
     void SetProg( const char *p )	{ prog = p;			}
     void SetProtocol( const char *var, const char *val );
@@ -90,6 +91,7 @@ public:
     void SetTrustFile( const char *p );
     void SetUser( const char *u )	{ client.SetUser( u );		}
     void SetVersion( const char *v )	{ version = v;			}
+    void SetRPCRetries( int n )		{ rpcRetries = n;		}
     void SetArrayConversion ( int i );
 
     int	 GetApiLevel()			{ return apiLevel;		}
@@ -104,6 +106,7 @@ public:
     const StrPtr &GetIgnoreFile()	{ return client.GetIgnoreFile();}
     const StrPtr &GetLanguage()		{ return client.GetLanguage();	}
     const StrPtr &GetPassword()		{ return client.GetPassword();	}
+    const StrPtr &GetPassword2()	{ return client.GetPassword2();	}
     const StrPtr &GetPort()		{ return client.GetPort();	}
     const StrPtr &GetProg()		{ return prog;			}
     const StrPtr &GetTicketFile()	{ return ticketFile;		}
@@ -116,12 +119,14 @@ public:
     int		  GetMaxResults()	{ return maxResults;		}
     int		  GetMaxScanRows()	{ return maxScanRows;		}
     int		  GetMaxLockTime()	{ return maxLockTime;		}
+    int		  GetRPCRetries()	{ return rpcRetries;		}
     int		  GetServerLevel();
     int		  ServerCaseSensitive();
     int		  ServerUnicode();
 
 
     // Session management
+    void InitResults()		{ ui.GetResults().Reset();	}
     VALUE Connect();		// P4Exception on error
     VALUE Connected();		// Return true if connected and not dropped.
     VALUE Disconnect();
@@ -169,6 +174,8 @@ public:
     VALUE SetHandler( VALUE handler );
     VALUE GetHandler() { return ui.GetHandler(); }
 
+    VALUE SetBreak( VALUE keepAlive );
+
     //	Progress API support
     VALUE SetProgress( VALUE progress );
     VALUE GetProgress() { return ui.GetProgress(); }
@@ -193,6 +200,8 @@ private:
     void RunCmd(const char *cmd, ClientUser *ui, int argc, char * const *argv);
 
     VALUE ConnectOrReconnect();	// internal connect method
+    int	  InitConnection( Error *e );
+    void  UpdateBreak( bool force = false );
 
     enum {
 	S_TAGGED 	= 0x0001,
@@ -252,7 +261,9 @@ private:
     StrBuf		version;
     StrBuf		ticketFile;
     StrBuf      trustFile;
+    int			rpcRetries;
     int			depth;
+    bool		breakInstalled;
     int			debug;
     int			exceptionLevel;
     int			apiLevel;

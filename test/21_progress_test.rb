@@ -26,6 +26,8 @@
 # DAMAGE.
 #-------------------------------------------------------------------------------
 
+require 'socket'
+
 class TC_Progress < Test::Unit::TestCase
 
   include P4RubyTest
@@ -114,8 +116,168 @@ class TC_Progress < Test::Unit::TestCase
 
   end
 
+  class FailingProgress < P4::Progress
+    attr_reader :calls
+
+    def initialize( failing )
+      @failing = failing
+      @calls = Hash.new( 0 )
+    end
+
+    def init( type )
+      record( :init )
+    end
+
+    def description( desc, units )
+      record( :description )
+    end
+
+    def total( total_data )
+      record( :total )
+    end
+
+    def update( position )
+      record( :update )
+    end
+
+    def done( fail )
+      record( :done )
+    end
+
+    private
+
+    def record( call )
+      @calls[ call ] += 1
+      raise ArgumentError, "#{call} failed" if call == @failing
+    end
+  end
+
+  class ProgressWithoutUpdate < P4::Progress
+    def init( type )
+    end
+
+    def description( desc, units )
+    end
+
+    def total( total_data )
+    end
+
+    def done( fail )
+    end
+  end
+
   def name
     "Test Progress API"
+  end
+
+  def free_port
+    socket = TCPServer.new( '127.0.0.1', 0 )
+    port = socket.addr[ 1 ]
+    socket.close
+    return port
+  end
+
+  def start_test_server
+    @p4.disconnect if @p4.connected?
+    port = free_port
+    options = { :out => File::NULL, :err => File::NULL }
+    options[ :pgroup ] = true unless windows_test?
+    pid = spawn( %(#{@@P4D} -r #{server_root} -L log -p localhost:#{port}),
+                 options )
+    p4 = P4.new
+    p4.port = "localhost:#{port}"
+    p4.password = SUPER_PASSWORD
+    deadline = Time.now + 10
+    begin
+      p4.connect
+    rescue P4Exception
+      raise if Time.now > deadline
+      sleep( 0.25 )
+      retry
+    end
+    p4.run_login
+    p4.cwd = client_root
+    p4.client = name.downcase.gsub( ' ', '-' )
+    spec = p4.fetch_client
+    spec._root = client_root
+    p4.save_client( spec )
+    return p4, pid
+  end
+
+  def stop_test_server( pid )
+    return if pid.nil?
+    begin
+      if windows_test?
+        system( "taskkill /f /pid #{pid}", out: File::NULL, err: File::NULL )
+      else
+        Process.kill( 'KILL', -pid )
+      end
+      Process.wait( pid )
+    rescue Errno::ESRCH, Errno::ECHILD, Errno::EPERM
+    end
+  end
+
+  def with_test_server
+    p4, pid = start_test_server
+    begin
+      yield p4
+    ensure
+      begin
+        p4.progress = nil
+        p4.disconnect if p4.connected?
+      rescue P4Exception, StandardError
+      end
+      stop_test_server( pid )
+    end
+  end
+
+  def add_progress_files( p4, dir )
+    path = File.join( client_root, dir )
+    Dir.mkdir( path )
+    5.times do
+      |i|
+      File.open( File.join( path, "file#{i}.txt" ), "w" ) { |f| f.write( "*" * 4096 ) }
+    end
+    p4.run_add( File.join( path, "..." ) )
+  end
+
+  def test_progress_exception_propagates
+    [ :init, :update, :done ].each do
+      |failing|
+      with_test_server do
+        |p4|
+        add_progress_files( p4, "progress_#{failing}" )
+        progress = FailingProgress.new( failing )
+        submitted = p4.run_changes( "-s", "submitted" ).length
+        p4.progress = progress
+        error = assert_raise( ArgumentError ) do
+          p4.run_submit( "-d", "Progress #{failing} raises" )
+        end
+        p4.progress = nil
+        assert_equal( submitted, p4.run_changes( "-s", "submitted" ).length,
+                      "The submit was committed although P4::Progress##{failing} raised" )
+        assert_equal( "#{failing} failed", error.message )
+        assert_equal( 1, progress.calls[ failing ],
+                      "P4::Progress##{failing} ran again after it raised" )
+        assert_kind_of( Array, p4.run_info,
+                        "The P4 object no longer runs commands after P4::Progress##{failing} raised" )
+      end
+    end
+  end
+
+  def test_progress_missing_method_raises
+    with_test_server do
+      |p4|
+      add_progress_files( p4, "progress_missing" )
+      p4.progress = ProgressWithoutUpdate.new
+      error = assert_raise( P4Exception ) do
+        p4.run_submit( "-d", "Progress without update" )
+      end
+      assert_match( /P4::Progress#update not implemented/, error.message )
+      p4.progress = nil
+      assert_kind_of( Array, p4.run_info,
+                      "The P4 object no longer runs commands after the missing method" )
+    end
   end
 
   def test_progress

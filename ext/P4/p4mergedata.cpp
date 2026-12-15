@@ -267,6 +267,6 @@ VALUE P4MergeData::Wrap(VALUE pClass) {
 }
 
 void P4MergeData::GCMark() {
-	// We don't hold Ruby objects
+	rb_gc_mark( info );
 }
 
